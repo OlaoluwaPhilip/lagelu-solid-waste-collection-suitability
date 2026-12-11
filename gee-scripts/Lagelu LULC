@@ -1,0 +1,211 @@
+//======================================================
+// Sentinel-2 Surface Reflectance (2025)
+//======================================================
+
+var image = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+    .filterDate('2025-01-01', '2025-12-31')
+    .filterBounds(Lagelu)
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20))
+    .median()
+    .clip(Lagelu);
+
+//======================================================
+// True Colour Composite
+//======================================================
+
+var trueColour = {
+  bands: ['B4', 'B3', 'B2'],
+  min: 0,
+  max: 3000
+};
+
+Map.addLayer(image, trueColour, 'Sentinel-2 True Colour (2025)');
+
+//======================================================
+// False Colour Composite
+//======================================================
+
+var falseColour = {
+  bands: ['B8', 'B4', 'B3'],
+  min: 0,
+  max: 3000
+};
+//======================================================
+// DEFINE CLASS LABEL
+//======================================================
+
+var label = 'LULC';
+
+//======================================================
+// SELECT PREDICTOR BANDS
+//======================================================
+
+var bands = [
+  'B2',   // Blue
+  'B3',   // Green
+  'B4',   // Red
+  'B8',   // Near Infrared
+  'B11',  // SWIR 1
+  'B12'   // SWIR 2
+];
+
+// Predictor image
+var predictor = image.select(bands);
+
+print('Predictor Image', predictor);
+Map.addLayer(image, falseColour, 'Sentinel-2 False Colour (2025)');
+
+Map.centerObject(Lagelu, 11);
+
+//======================================================
+// MERGE TRAINING SAMPLES
+//======================================================
+
+var training = Water
+    .merge(Builtup)
+    .merge(Vegetation)
+    .merge(Bareland);
+
+print('Training Samples', training);
+
+//======================================================
+// SAMPLE TRAINING DATA
+//======================================================
+
+var samples = predictor.sampleRegions({
+  collection: training,
+  properties: [label],
+  scale: 10,
+  geometries: true
+});
+
+print('Training Samples', samples);
+
+//======================================================
+// SPLIT INTO TRAINING (80%) AND TEST (20%)
+//======================================================
+
+var withRandom = samples.randomColumn('random');
+
+var trainSet = withRandom.filter(ee.Filter.lt('random', 0.8));
+
+var testSet = withRandom.filter(ee.Filter.gte('random', 0.8));
+
+print('Training Features', trainSet.size());
+print('Testing Features', testSet.size());
+
+//======================================================
+// TRAIN RANDOM FOREST
+//======================================================
+
+var classifier = ee.Classifier.smileRandomForest({
+  numberOfTrees: 100,
+  seed: 1
+}).train({
+  features: trainSet,
+  classProperty: label,
+  inputProperties: bands
+});
+
+//======================================================
+// CLASSIFY IMAGE
+//======================================================
+
+var classified = predictor.classify(classifier);
+
+//======================================================
+// DISPLAY CLASSIFICATION
+//======================================================
+
+Map.addLayer(classified, {
+  min: 0,
+  max: 3,
+  palette: [
+    '#0000FF', // Water
+    '#FF0000', // Built-up
+    '#008000', // Vegetation
+    '#FFFF00'  // Bareland
+  ]
+}, 'LULC 2025');
+
+//======================================================
+// VALIDATION
+//======================================================
+
+var validated = testSet.classify(classifier);
+
+var confusionMatrix = validated.errorMatrix(label, 'classification');
+
+print('Confusion Matrix', confusionMatrix);
+print('Overall Accuracy', confusionMatrix.accuracy());
+print('Kappa', confusionMatrix.kappa());
+print('Producer Accuracy', confusionMatrix.producersAccuracy());
+print('User Accuracy', confusionMatrix.consumersAccuracy());
+
+//======================================================
+// AREA STATISTICS
+//======================================================
+
+// Count pixels for each class
+var histogram = classified.reduceRegion({
+  reducer: ee.Reducer.frequencyHistogram(),
+  geometry: Lagelu,
+  scale: 10,
+  maxPixels: 1e13,
+  tileScale: 4
+});
+
+print('Histogram', histogram);
+
+// Extract pixel counts
+var counts = ee.Dictionary(histogram.get('classification'));
+
+print('Pixel Counts', counts);
+
+// Sentinel-2 pixel area (10 m × 10 m)
+var pixelArea = 100;
+
+// Area in hectares
+var classAreaHa = counts.map(function(key, value) {
+  return ee.Number(value)
+      .multiply(pixelArea)
+      .divide(10000);
+});
+
+print('Area (ha)', classAreaHa);
+
+// Area in square kilometres
+var classAreaKm2 = counts.map(function(key, value) {
+  return ee.Number(value)
+      .multiply(pixelArea)
+      .divide(1000000);
+});
+
+print('Area (km²)', classAreaKm2);
+
+// Total area
+var totalArea = ee.Number(classAreaKm2.values().reduce(ee.Reducer.sum()));
+
+print('Total Area (km²)', totalArea);
+
+// Percentage area
+var percentArea = classAreaKm2.map(function(key, value) {
+  return ee.Number(value)
+      .divide(totalArea)
+      .multiply(100);
+});
+
+print('Percentage Area (%)', percentArea);
+
+//======================================================
+// EXPORT
+//======================================================
+
+Export.image.toDrive({
+  image: classified,
+  description: 'Lagelu_LULC_2025_RF',
+  folder: 'GEE',
+  region: Lagelu,
+  scale: 10,
+  maxPixels: 1e13
+});
